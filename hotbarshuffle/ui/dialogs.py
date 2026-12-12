@@ -67,7 +67,7 @@ class SettingsDialog(QDialog):
         self.repeat = QCheckBox("Switch again while you hold the button")
         self.repeat.setChecked(s.repeat_while_held)
         self.interval = _spin(50, 2000, s.repeat_interval_ms, step=10)
-        self.avoid = QCheckBox("Never pick the same block twice in a row")
+        self.avoid = QCheckBox("Never pick the same block twice in a row (mix mode)")
         self.avoid.setChecked(s.avoid_repeats)
         self.only_pool = QCheckBox("Switch only when the held block is in the mix")
         self.only_pool.setChecked(s.only_when_pool_selected)
@@ -93,12 +93,25 @@ class SettingsDialog(QDialog):
         self.slot_keys = QLineEdit(s.slot_keys)
         self.slot_keys.setPlaceholderText("123456789")
         self.hold = _spin(5, 200, s.key_hold_ms)
+        self.layer_up = QComboBox()
+        self.layer_up.setEditable(True)
+        self.layer_up.addItems(HOTKEY_CHOICES)
+        self.layer_up.setCurrentText(s.layer_up_key)
+        self.layer_down = QComboBox()
+        self.layer_down.setEditable(True)
+        self.layer_down.addItems(HOTKEY_CHOICES)
+        self.layer_down.setCurrentText(s.layer_down_key)
+        self.reroll = QCheckBox("Pick a new block at once when the layer changes")
+        self.reroll.setChecked(s.reroll_on_layer_change)
 
         g2 = QGroupBox("Keys")
         f2 = QFormLayout(g2)
         f2.addRow("On/off hotkey", self.hotkey)
         f2.addRow("Hotbar keys", self.slot_keys)
         f2.addRow("Key hold time", self.hold)
+        f2.addRow("Next layer (gradient)", self.layer_up)
+        f2.addRow("Previous layer (gradient)", self.layer_down)
+        f2.addRow(self.reroll)
         f2.addRow(_hint("Hotbar keys must match your Minecraft key bindings: 9 characters, or 9 names separated by commas."))
 
         # Safety and overlay
@@ -139,11 +152,24 @@ class SettingsDialog(QDialog):
         lay.addWidget(buttons)
 
     def _accept(self) -> None:
-        if vk_from_name(self.hotkey.currentText()) is None:
-            QMessageBox.warning(self, "Settings", "The on/off hotkey is not a known key.")
+        hotkeys = {
+            "on/off hotkey": vk_from_name(self.hotkey.currentText()),
+            "next layer key": vk_from_name(self.layer_up.currentText()),
+            "previous layer key": vk_from_name(self.layer_down.currentText()),
+        }
+        for label, vk in hotkeys.items():
+            if vk is None:
+                QMessageBox.warning(self, "Settings", f"The {label} is not a known key.")
+                return
+        if len(set(hotkeys.values())) != len(hotkeys):
+            QMessageBox.warning(self, "Settings", "The on/off key and the two layer keys must be different keys.")
             return
-        if parse_slot_keys(self.slot_keys.text()) is None:
+        slot_vks = parse_slot_keys(self.slot_keys.text())
+        if slot_vks is None:
             QMessageBox.warning(self, "Settings", "Give exactly 9 hotbar keys, for example 123456789.")
+            return
+        if set(slot_vks) & set(hotkeys.values()):
+            QMessageBox.warning(self, "Settings", "A hotbar key cannot also be the on/off key or a layer key.")
             return
         self.accept()
 
@@ -158,6 +184,9 @@ class SettingsDialog(QDialog):
         s.toggle_hotkey = self.hotkey.currentText().strip().upper()
         s.slot_keys = self.slot_keys.text().strip()
         s.key_hold_ms = self.hold.value()
+        s.layer_up_key = self.layer_up.currentText().strip().upper()
+        s.layer_down_key = self.layer_down.currentText().strip().upper()
+        s.reroll_on_layer_change = self.reroll.isChecked()
         s.require_game_focus = self.focus.isChecked()
         s.pause_when_cursor_visible = self.cursor.isChecked()
         s.show_overlay = self.overlay.isChecked()

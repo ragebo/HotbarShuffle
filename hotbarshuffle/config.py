@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 from hotbarshuffle import APP_NAME
+from hotbarshuffle.gradient import CURVES, MAX_LAYERS, MIN_LAYERS, GradientPlan
 
 SLOT_COUNT = 9
 
@@ -34,6 +35,9 @@ class Settings:
     repeat_while_held: bool = True
     repeat_interval_ms: int = 200
     key_hold_ms: int = 25
+    layer_up_key: str = "F9"
+    layer_down_key: str = "F7"
+    reroll_on_layer_change: bool = True
     # Randomizer
     avoid_repeats: bool = False
     only_when_pool_selected: bool = True
@@ -55,9 +59,23 @@ class SlotSetting:
 
 
 @dataclass
+class GradientConfig:
+    stops: list[int] = field(default_factory=list)  # slot indices, bottom to top
+    layers: int = 12
+    curve: str = "linear"
+    blend: int = 0  # percent, 0..100
+    layer: int = 0  # current layer, 0 = bottom
+
+    def plan(self) -> GradientPlan:
+        return GradientPlan(tuple(self.stops), self.layers, self.curve, self.blend / 100.0)
+
+
+@dataclass
 class Config:
     settings: Settings = field(default_factory=Settings)
     slots: list[SlotSetting] = field(default_factory=lambda: [SlotSetting() for _ in range(SLOT_COUNT)])
+    mode: str = "mix"  # "mix" or "gradient"
+    gradient: GradientConfig = field(default_factory=GradientConfig)
     # {"geometry": {...}, "reader": {...} | None}. None if not calibrated.
     hotbar: dict[str, Any] | None = None
     start_enabled: bool = False
@@ -88,6 +106,20 @@ def _coerce(cls: type, data: Any) -> Any:
     return obj
 
 
+def _load_gradient(data: Any) -> GradientConfig:
+    g = _coerce(GradientConfig, data)
+    stops = data.get("stops") if isinstance(data, dict) else None
+    if isinstance(stops, list):
+        clean = [v for v in stops if isinstance(v, int) and not isinstance(v, bool) and 0 <= v < SLOT_COUNT]
+        g.stops = list(dict.fromkeys(clean))
+    g.layers = max(MIN_LAYERS, min(MAX_LAYERS, g.layers))
+    g.blend = max(0, min(100, g.blend))
+    g.layer = max(0, min(g.layers - 1, g.layer))
+    if g.curve not in CURVES:
+        g.curve = "linear"
+    return g
+
+
 def load_config(path: Path | None = None) -> Config:
     path = path or config_dir() / "config.json"
     try:
@@ -105,6 +137,8 @@ def load_config(path: Path | None = None) -> Config:
     hotbar = data.get("hotbar")
     cfg.hotbar = hotbar if isinstance(hotbar, dict) else None
     cfg.start_enabled = bool(data.get("start_enabled", False))
+    cfg.mode = "gradient" if data.get("mode") == "gradient" else "mix"
+    cfg.gradient = _load_gradient(data.get("gradient"))
     return cfg
 
 
@@ -115,6 +149,8 @@ def save_config(cfg: Config, path: Path | None = None) -> None:
         "slots": [asdict(s) for s in cfg.slots],
         "hotbar": cfg.hotbar,
         "start_enabled": cfg.start_enabled,
+        "mode": cfg.mode,
+        "gradient": asdict(cfg.gradient),
     }
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
