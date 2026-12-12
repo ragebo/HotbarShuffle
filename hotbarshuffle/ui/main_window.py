@@ -5,6 +5,9 @@ from __future__ import annotations
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QCloseEvent, QColor
 from PySide6.QtWidgets import (
+    QButtonGroup,
+    QComboBox,
+    QFormLayout,
     QFrame,
     QHBoxLayout,
     QLabel,
@@ -12,6 +15,8 @@ from PySide6.QtWidgets import (
     QMenu,
     QMessageBox,
     QPushButton,
+    QSlider,
+    QSpinBox,
     QToolButton,
     QVBoxLayout,
     QWidget,
@@ -21,13 +26,14 @@ from hotbarshuffle import APP_NAME, __version__, winapi
 from hotbarshuffle.config import Config, save_config
 from hotbarshuffle.engine import Engine, WindowsGameEnv
 from hotbarshuffle.game import GameWindow
+from hotbarshuffle.gradient import CURVE_LABELS, CURVES, MAX_LAYERS, MIN_LAYERS
 from hotbarshuffle.keys import parse_slot_keys
 from hotbarshuffle.library import Library
 from hotbarshuffle.randomizer import shares
 from hotbarshuffle.ui import theme
 from hotbarshuffle.ui.dialogs import CalibrateDialog, LibraryDialog, SettingsDialog
 from hotbarshuffle.ui.overlay import Overlay
-from hotbarshuffle.ui.widgets import MixBar, SlotCard, repolish, to_pixmap
+from hotbarshuffle.ui.widgets import GradientPreview, MixBar, SlotCard, repolish, to_pixmap
 from hotbarshuffle.ui.workers import GameJob
 from hotbarshuffle.vision import (
     Frame,
@@ -50,6 +56,7 @@ class EngineBridge(QObject):
     switched = Signal(int)
     current = Signal(int)
     status = Signal(str)
+    layer = Signal(int, bool)
 
 
 def _chip(text: str = "") -> QLabel:
@@ -85,10 +92,12 @@ class MainWindow(QMainWindow):
         self.engine.on_switch = self.bridge.switched.emit
         self.engine.on_current = self.bridge.current.emit
         self.engine.on_status = self.bridge.status.emit
+        self.engine.on_layer = self.bridge.layer.emit
         self.bridge.enabled.connect(self._on_engine_enabled)
         self.bridge.switched.connect(self._on_engine_switched)
         self.bridge.current.connect(self._set_current_card)
         self.bridge.status.connect(self._on_engine_status)
+        self.bridge.layer.connect(self._on_engine_layer)
 
         self.overlay = Overlay()
         self.overlay.set_show_percent(cfg.settings.overlay_show_percent)
@@ -107,8 +116,11 @@ class MainWindow(QMainWindow):
         for i, card in enumerate(self.cards):
             card.set_state(cfg.slots[i].enabled, cfg.slots[i].weight)
         self._update_key_labels()
+        self._update_layer_keys_hint()
         self._update_toggle(False)
-        self._refresh_mix()
+        self._load_gradient_controls()
+        self.engine.set_gradient(None, layer=cfg.gradient.layer)
+        self._set_mode(cfg.mode)
 
         if self.geometry is not None:
             self.env.set_hotbar(self.geometry, self.reader)
@@ -155,10 +167,29 @@ class MainWindow(QMainWindow):
         self.toggle_btn.setCheckable(True)
         self.toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.toggle_btn.clicked.connect(self._toggle_clicked)
+        modes = QHBoxLayout()
+        modes.setSpacing(0)
+        self.mode_mix = QPushButton("Mix")
+        self.mode_grad = QPushButton("Gradient")
+        self.mode_group = QButtonGroup(self)
+        for b, pos, mode, tip in (
+            (self.mode_mix, "left", "mix", "Mix: each block has a fixed weight."),
+            (self.mode_grad, "right", "gradient", "Gradient: the weights change from layer to layer."),
+        ):
+            b.setObjectName("seg")
+            b.setProperty("pos", pos)
+            b.setCheckable(True)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.setToolTip(tip)
+            b.clicked.connect(lambda _checked=False, m=mode: self._set_mode(m))
+            self.mode_group.addButton(b)
+            modes.addWidget(b)
         header.addWidget(logo)
         header.addSpacing(6)
         header.addLayout(titles)
         header.addStretch(1)
+        header.addLayout(modes)
+        header.addSpacing(16)
         header.addWidget(self.toggle_btn)
         root.addLayout(header)
 
@@ -220,11 +251,11 @@ class MainWindow(QMainWindow):
         ph = QHBoxLayout()
         sec = QLabel("Hotbar")
         sec.setObjectName("sectionTitle")
-        hint = QLabel("Click an icon to put the block in the mix. Move a fader to make a block more common.")
-        hint.setObjectName("hint")
+        self.hotbar_hint = QLabel("")
+        self.hotbar_hint.setObjectName("hint")
         ph.addWidget(sec)
         ph.addSpacing(10)
-        ph.addWidget(hint)
+        ph.addWidget(self.hotbar_hint)
         ph.addStretch(1)
         pl.addLayout(ph)
         cards_row = QHBoxLayout()
@@ -234,6 +265,7 @@ class MainWindow(QMainWindow):
             card = SlotCard(i)
             card.changed.connect(self._on_card_changed)
             card.name_edited.connect(self._on_name_edited)
+            card.icon_clicked.connect(self._on_gradient_icon)
             self.cards.append(card)
             cards_row.addWidget(card)
         pl.addLayout(cards_row)
@@ -267,12 +299,146 @@ class MainWindow(QMainWindow):
         ml.addLayout(mh)
         self.mixbar = MixBar()
         ml.addWidget(self.mixbar)
+        self.mix_panel = mix
         root.addWidget(mix)
+        self.grad_panel = self._build_gradient_panel()
+        root.addWidget(self.grad_panel)
         root.addStretch(1)
 
         self.setCentralWidget(central)
         self.statusBar().showMessage("Ready")
         self.setMinimumWidth(1010)
+
+    def _build_gradient_panel(self) -> QFrame:
+        panel = QFrame()
+        panel.setObjectName("panel")
+        gl = QVBoxLayout(panel)
+        gl.setContentsMargins(14, 12, 14, 14)
+        gl.setSpacing(10)
+
+        head = QHBoxLayout()
+        title = QLabel("Gradient")
+        title.setObjectName("sectionTitle")
+        self.grad_stats = QLabel("")
+        self.grad_stats.setObjectName("hint")
+        head.addWidget(title)
+        head.addSpacing(10)
+        head.addWidget(self.grad_stats)
+        head.addStretch(1)
+        for text, slot, tip in (
+            ("Reverse", self._reverse_gradient, "Swap the start and the end (for a build from the top down)"),
+            ("New preview", lambda: self.preview.reshuffle(), "Show a different random pattern in the preview"),
+            ("Clear gradient", self._clear_gradient, "Remove all blocks from the gradient"),
+        ):
+            b = QPushButton(text)
+            b.setObjectName("flat")
+            b.setToolTip(tip)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(slot)
+            head.addWidget(b)
+        gl.addLayout(head)
+
+        body = QHBoxLayout()
+        body.setSpacing(18)
+
+        # Left column: current layer and gradient shape.
+        left = QVBoxLayout()
+        left.setSpacing(8)
+        cur_title = QLabel("Current layer")
+        cur_title.setObjectName("hint")
+        left.addWidget(cur_title)
+        stepper = QHBoxLayout()
+        stepper.setSpacing(10)
+        self.layer_down_btn = QPushButton("\u2212")
+        self.layer_down_btn.setObjectName("step")
+        self.layer_down_btn.setToolTip("One layer down")
+        self.layer_down_btn.clicked.connect(lambda: self._go_layer(self.engine.layer - 1))
+        self.layer_up_btn = QPushButton("+")
+        self.layer_up_btn.setObjectName("step")
+        self.layer_up_btn.setToolTip("One layer up")
+        self.layer_up_btn.clicked.connect(lambda: self._go_layer(self.engine.layer + 1))
+        self.layer_value = QLabel("1")
+        self.layer_value.setObjectName("layerValue")
+        self.layer_value.setMinimumWidth(44)
+        self.layer_value.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.layer_of = QLabel("of 12")
+        self.layer_of.setObjectName("layerOf")
+        stepper.addWidget(self.layer_down_btn)
+        stepper.addWidget(self.layer_value)
+        stepper.addWidget(self.layer_of)
+        stepper.addWidget(self.layer_up_btn)
+        stepper.addStretch(1)
+        left.addLayout(stepper)
+        reset = QPushButton("Back to layer 1")
+        reset.setObjectName("flat")
+        reset.setCursor(Qt.CursorShape.PointingHandCursor)
+        reset.clicked.connect(lambda: self._go_layer(0))
+        self.layer_keys_hint = QLabel("")
+        self.layer_keys_hint.setObjectName("hint")
+        self.layer_keys_hint.setWordWrap(True)
+        row = QHBoxLayout()
+        row.addWidget(reset)
+        row.addStretch(1)
+        left.addLayout(row)
+        left.addWidget(self.layer_keys_hint)
+        left.addSpacing(6)
+
+        form = QFormLayout()
+        form.setHorizontalSpacing(12)
+        form.setVerticalSpacing(8)
+        self.height_spin = QSpinBox()
+        self.height_spin.setRange(MIN_LAYERS, MAX_LAYERS)
+        self.height_spin.setSuffix(" layers")
+        self.height_spin.setToolTip(
+            "How tall the gradient is, from the start block to the end block.\nType a number or use the mouse wheel."
+        )
+        self.height_spin.setButtonSymbols(QSpinBox.ButtonSymbols.NoButtons)
+        self.height_spin.valueChanged.connect(self._on_height_changed)
+        self.curve_combo = QComboBox()
+        for key in CURVES:
+            self.curve_combo.addItem(CURVE_LABELS[key], key)
+        self.curve_combo.setToolTip(
+            "Linear: the same change at each layer. Smooth: slow at the ends, fast in the middle. "
+            "Slow start or slow end: the start block or the end block stays longer."
+        )
+        self.curve_combo.currentIndexChanged.connect(self._on_curve_changed)
+        blend_row = QHBoxLayout()
+        self.blend_slider = QSlider(Qt.Orientation.Horizontal)
+        self.blend_slider.setRange(0, 100)
+        self.blend_slider.setToolTip(
+            "0%: the first layer is all start block and the last layer is all end block. "
+            "More blend lets each block reach further into the next blocks."
+        )
+        self.blend_slider.valueChanged.connect(self._on_blend_changed)
+        self.blend_label = QLabel("0%")
+        self.blend_label.setMinimumWidth(36)
+        blend_row.addWidget(self.blend_slider, 1)
+        blend_row.addWidget(self.blend_label)
+        form.addRow("Height", self.height_spin)
+        form.addRow("Curve", self.curve_combo)
+        form.addRow("Blend", blend_row)
+        left.addLayout(form)
+        left.addStretch(1)
+        left_box = QWidget()
+        left_box.setLayout(left)
+        left_box.setFixedWidth(290)
+        body.addWidget(left_box)
+
+        # Right column: wall preview and the share of each block at this layer.
+        right = QVBoxLayout()
+        right.setSpacing(8)
+        self.preview = GradientPreview()
+        self.preview.layer_clicked.connect(self._go_layer)
+        right.addWidget(self.preview, 1)
+        this_layer = QLabel("Blocks at the current layer")
+        this_layer.setObjectName("hint")
+        right.addWidget(this_layer)
+        self.layer_bar = MixBar()
+        self.layer_bar.empty_text = "Pick two or more blocks to see the share at this layer"
+        right.addWidget(self.layer_bar)
+        body.addLayout(right, 1)
+        gl.addLayout(body)
+        return panel
 
     # -- saved hotbar calibration -------------------------------------------------
 
@@ -410,9 +576,13 @@ class MainWindow(QMainWindow):
         return self.slot_color[i] or QColor(theme.FALLBACK_COLORS[i])
 
     def _refresh_mix(self) -> None:
+        if self.cfg.mode == "gradient":
+            self._refresh_gradient()
+            return
         s = self.cfg.settings
         weights = self.cfg.weights()
         self.engine.set_pool(weights)
+        self.overlay.set_gradient(None, 0, [])
         usable = {i: w for i, w in weights.items() if not (s.skip_empty_slots and self.slot_empty[i])}
         sh = shares(usable, s.avoid_repeats)
         colors = {i: self._color(i) for i in sh}
@@ -428,6 +598,162 @@ class MainWindow(QMainWindow):
         n = len(sh)
         self.stats.setText(
             f"{n} block{'s' if n != 1 else ''} in the mix · {self.switch_count} switches this session"
+        )
+
+    # -- gradient mode ----------------------------------------------------------------
+
+    def _set_mode(self, mode: str) -> None:
+        mode = "gradient" if mode == "gradient" else "mix"
+        changed = mode != self.cfg.mode
+        self.cfg.mode = mode
+        gradient = mode == "gradient"
+        self.mode_mix.setChecked(not gradient)
+        self.mode_grad.setChecked(gradient)
+        self.mix_panel.setVisible(not gradient)
+        self.grad_panel.setVisible(gradient)
+        for i, card in enumerate(self.cards):
+            card.set_mode(gradient)
+            if not gradient:
+                card.set_state(self.cfg.slots[i].enabled, self.cfg.slots[i].weight)
+        self.hotbar_hint.setText(
+            "Click the blocks from the bottom of the build to the top. The faders show the share at the current layer."
+            if gradient
+            else "Click an icon to put the block in the mix. Move a fader to make a block more common."
+        )
+        if gradient:
+            self.engine.set_gradient(self.cfg.gradient.plan(), layer=self.cfg.gradient.layer)
+        else:
+            self.engine.set_gradient(None)
+        self._refresh_mix()
+        if changed:
+            self._save_later()
+            self.statusBar().showMessage("Gradient mode" if gradient else "Mix mode", 3000)
+            if not self.isMaximized():
+                QTimer.singleShot(0, lambda: self.resize(self.width(), self.sizeHint().height()))
+
+    def _load_gradient_controls(self) -> None:
+        g = self.cfg.gradient
+        for w in (self.height_spin, self.curve_combo, self.blend_slider):
+            w.blockSignals(True)
+        self.height_spin.setValue(g.layers)
+        self.curve_combo.setCurrentIndex(max(0, self.curve_combo.findData(g.curve)))
+        self.blend_slider.setValue(g.blend)
+        self.blend_label.setText(f"{g.blend}%")
+        for w in (self.height_spin, self.curve_combo, self.blend_slider):
+            w.blockSignals(False)
+
+    def _refresh_gradient(self) -> None:
+        s = self.cfg.settings
+        g = self.cfg.gradient
+        plan = g.plan()
+        self.engine.set_gradient(plan)
+        layer = self.engine.layer
+        g.layer = layer
+        empty = {i for i in range(SLOT_COUNT) if self.slot_empty[i]} if s.skip_empty_slots else set()
+        weights = plan.weights(layer, exclude=empty)
+        table = plan.table(exclude=empty)
+        stops = list(dict.fromkeys(g.stops))
+        colors = {i: self._color(i) for i in stops}
+        for i, card in enumerate(self.cards):
+            if i not in stops:
+                card.set_gradient_state("", None)
+                continue
+            k = stops.index(i)
+            if k == 0:
+                role = "START"
+            elif k == len(stops) - 1:
+                role = "END"
+            else:
+                role = f"STOP {k + 1}"
+            card.set_gradient_state(role, weights.get(i, 0.0))
+            if i in empty:
+                card.set_share(None, "empty")
+        self.preview.set_data(table, colors, layer)
+        self.layer_bar.set_segments([(i, weights[i], colors[i], self.slot_name[i]) for i in stops if i in weights])
+        self.layer_value.setText(str(layer + 1))
+        self.layer_of.setText(f"of {g.layers}")
+        self.layer_down_btn.setEnabled(layer > 0)
+        self.layer_up_btn.setEnabled(layer < g.layers - 1)
+        self.overlay.set_mix(weights, colors)
+        self.overlay.set_gradient(layer, g.layers, self._layer_colors(table, colors))
+        n = len(stops)
+        if n < 2:
+            text = "Click at least two slot icons: the start block first, then the end block"
+        else:
+            text = f"{n} blocks in the gradient · {self.switch_count} switches this session"
+        self.grad_stats.setText(text)
+
+    @staticmethod
+    def _layer_colors(table: list[dict[int, float]], colors: dict[int, QColor]) -> list[QColor]:
+        """The average color of each layer, for the overlay meter."""
+        out = []
+        for weights in table:
+            r = g = b = 0.0
+            for slot, w in weights.items():
+                c = colors.get(slot, QColor("#777777"))
+                r, g, b = r + w * c.red(), g + w * c.green(), b + w * c.blue()
+            out.append(QColor(int(r), int(g), int(b)) if weights else QColor(40, 40, 40))
+        return out
+
+    def _on_gradient_icon(self, i: int) -> None:
+        stops = self.cfg.gradient.stops
+        if i in stops:
+            stops.remove(i)
+        elif self.slot_empty[i]:
+            self.statusBar().showMessage(f"Slot {i + 1} is empty. Put a block in it first.", 5000)
+            return
+        else:
+            stops.append(i)
+        self._refresh_mix()
+        self._save_later()
+
+    def _reverse_gradient(self) -> None:
+        self.cfg.gradient.stops.reverse()
+        self._refresh_mix()
+        self._save_later()
+
+    def _clear_gradient(self) -> None:
+        self.cfg.gradient.stops.clear()
+        self._refresh_mix()
+        self._save_later()
+
+    def _on_height_changed(self, value: int) -> None:
+        self.cfg.gradient.layers = value
+        self._refresh_mix()
+        self._save_later()
+
+    def _on_curve_changed(self, _index: int) -> None:
+        self.cfg.gradient.curve = self.curve_combo.currentData() or "linear"
+        self._refresh_mix()
+        self._save_later()
+
+    def _on_blend_changed(self, value: int) -> None:
+        self.cfg.gradient.blend = value
+        self.blend_label.setText(f"{value}%")
+        self._refresh_mix()
+        self._save_later()
+
+    def _go_layer(self, layer: int) -> None:
+        self.cfg.gradient.layer = self.engine.set_layer(layer)
+        self._refresh_mix()
+        self._save_later()
+
+    def _on_engine_layer(self, layer: int, moved: bool) -> None:
+        g = self.cfg.gradient
+        g.layer = layer
+        self._refresh_mix()
+        self._save_later()
+        self.overlay.note_layer(moved)
+        if moved:
+            msg = f"Layer {layer + 1} of {g.layers}"
+        else:
+            msg = "This is the top layer" if layer >= g.layers - 1 else "This is the bottom layer"
+        self.statusBar().showMessage(msg, 3000)
+
+    def _update_layer_keys_hint(self) -> None:
+        s = self.cfg.settings
+        self.layer_keys_hint.setText(
+            f"In the game, press {s.layer_up_key} to go up one layer and {s.layer_down_key} to go down."
         )
 
     # -- card events -------------------------------------------------------------------
@@ -612,6 +938,7 @@ class MainWindow(QMainWindow):
             self.engine.reload_keys()
             self.overlay.set_show_percent(self.cfg.settings.overlay_show_percent)
             self._update_key_labels()
+            self._update_layer_keys_hint()
             self._update_toggle(self.engine.enabled)
             self._refresh_mix()
             self._save()

@@ -22,6 +22,7 @@ from typing import Protocol
 from hotbarshuffle import winapi
 from hotbarshuffle.config import Settings
 from hotbarshuffle.game import GameWindow
+from hotbarshuffle.gradient import GradientPlan
 from hotbarshuffle.keys import parse_slot_keys, pynput_vk, vk_from_name
 from hotbarshuffle.randomizer import WeightedPicker
 from hotbarshuffle.vision import HotbarGeometry, SelectionReader
@@ -99,6 +100,7 @@ class Engine:
         self.on_switch: Callable[[int], None] = lambda slot: None
         self.on_current: Callable[[int], None] = lambda slot: None
         self.on_status: Callable[[str], None] = lambda text: None
+        self.on_layer: Callable[[int, bool], None] = lambda layer, moved: None
 
         self._lock = threading.RLock()
         self._events: queue.Queue[tuple[str, object]] = queue.Queue()
@@ -116,7 +118,11 @@ class Engine:
         self._listeners: list[object] = []
         self._right_button: object = None
         self._toggle_vk: int | None = None
+        self._layer_up_vk: int | None = None
+        self._layer_down_vk: int | None = None
         self._slot_vks: list[int] = DEFAULT_SLOT_VKS
+        self._plan: GradientPlan | None = None
+        self._layer = 0
         self.reload_keys()
 
     # -- settings and state (any thread) ---------------------------------------
@@ -124,6 +130,8 @@ class Engine:
     def reload_keys(self) -> None:
         with self._lock:
             self._toggle_vk = vk_from_name(self.settings.toggle_hotkey)
+            self._layer_up_vk = vk_from_name(self.settings.layer_up_key)
+            self._layer_down_vk = vk_from_name(self.settings.layer_down_key)
             self._slot_vks = parse_slot_keys(self.settings.slot_keys) or DEFAULT_SLOT_VKS
 
     @property
@@ -165,10 +173,59 @@ class Engine:
             if slot is not None:
                 self._set_current(slot)
 
+    # -- gradient mode -----------------------------------------------------------
+
+    def set_gradient(self, plan: GradientPlan | None, layer: int | None = None) -> None:
+        """Turn gradient mode on (with a plan) or off (None)."""
+        with self._lock:
+            self._plan = plan
+            if layer is not None:
+                self._layer = layer
+            if plan is not None:
+                self._layer = plan.clamp_layer(self._layer)
+
+    @property
+    def gradient(self) -> GradientPlan | None:
+        return self._plan
+
+    @property
+    def layer(self) -> int:
+        return self._layer
+
+    def set_layer(self, layer: int) -> int:
+        """Set the current layer from the UI. Return the layer after the clamp."""
+        with self._lock:
+            self._layer = self._plan.clamp_layer(layer) if self._plan else max(0, int(layer))
+            return self._layer
+
+    def _change_layer(self, delta: int, now: float) -> None:
+        plan = self._plan
+        if plan is None:
+            return
+        new = plan.clamp_layer(self._layer + delta)
+        moved = new != self._layer
+        self._layer = new
+        self.on_layer(new, moved)
+        # Pick a block for the new layer now, so the next block already fits.
+        if moved and self.settings.reroll_on_layer_change and self._active():
+            self._schedule(now, repeat=False)
+
+    # -- pool ------------------------------------------------------------------------
+
     def pool(self) -> dict[int, float]:
+        """The weights for the next pick (gradient: the shares of the current layer)."""
         with self._lock:
             empty = self._empty if self.settings.skip_empty_slots else set()
+            if self._plan is not None:
+                return self._plan.weights(self._layer, exclude=empty)
             return {k: w for k, w in self._weights.items() if w > 0 and k not in empty}
+
+    def members(self) -> set[int]:
+        """Slots that belong to the mix or the gradient, also with zero weight now."""
+        with self._lock:
+            if self._plan is not None:
+                return set(self._plan.stops)
+            return {k for k, w in self._weights.items() if w > 0}
 
     # -- event logic (engine thread; tests call it directly) ----------------------
 
@@ -184,6 +241,10 @@ class Engine:
             if kind == "key":
                 if value == self._toggle_vk:
                     self.toggle()
+                elif value is not None and value in (self._layer_up_vk, self._layer_down_vk):
+                    # Ignore the layer keys in other programs, so typing there does not move the gradient.
+                    if not s.require_game_focus or self.env.game_focused():
+                        self._change_layer(1 if value == self._layer_up_vk else -1, now)
                 elif value in self._slot_vks and self.env.game_focused():
                     self._set_current(self._slot_vks.index(value))
             elif kind == "scroll":
@@ -239,17 +300,20 @@ class Engine:
             self._status(why)
             return False
         pool = self.pool()
+        gradient = self._plan is not None
         if not pool:
-            self._status("No blocks are in the mix")
+            self._status("No blocks are in the gradient" if gradient else "No blocks are in the mix")
             return False
         seen = self.env.read_selected()
         if seen is not None:
             self._set_current(seen)
         current = self.current
-        if s.only_when_pool_selected and current is not None and current not in pool:
-            self._status(f"Slot {current + 1} is not in the mix: no switch")
+        if s.only_when_pool_selected and current is not None and current not in self.members():
+            where = "gradient" if gradient else "mix"
+            self._status(f"Slot {current + 1} is not in the {where}: no switch")
             return False
-        target = self.picker.pick(pool, current, s.avoid_repeats)
+        # "Avoid repeats" would flatten a gradient (two blocks would become 50/50).
+        target = self.picker.pick(pool, current, s.avoid_repeats and not gradient)
         if target is None:
             return False
         if target != current and not self.env.press(self._slot_vks[target], s.key_hold_ms):

@@ -3,6 +3,7 @@
 It shows:
   * a colored tab above each slot in the mix, with the block's share,
   * a "SHUFFLE ON/OFF" badge to the left of the hotbar,
+  * in gradient mode: the layer number and a meter of the whole gradient,
   * messages during hotbar detection.
 
 The window never takes focus or mouse input, and on Windows 10 2004+ it
@@ -13,8 +14,8 @@ from __future__ import annotations
 
 import time
 
-from PySide6.QtCore import QRect, QRectF, Qt, QTimer
-from PySide6.QtGui import QColor, QFont, QFontMetricsF, QGuiApplication, QPainter, QPainterPath, QPen
+from PySide6.QtCore import QPointF, QRect, QRectF, Qt, QTimer
+from PySide6.QtGui import QColor, QFont, QFontMetricsF, QGuiApplication, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import QWidget
 
 from hotbarshuffle import winapi
@@ -78,6 +79,11 @@ class Overlay(QWidget):
         self._capture_hidden = False
         self._pulse_slot: int | None = None
         self._pulse_until = 0.0
+        self._layer: int | None = None
+        self._layers = 0
+        self._layer_colors: list[QColor] = []
+        self._layer_pulse_until = 0.0
+        self._layer_limit = False
 
     # -- state ------------------------------------------------------------------
 
@@ -124,6 +130,23 @@ class Overlay(QWidget):
         self.update()
         QTimer.singleShot(200, self.update)
 
+    def set_gradient(self, layer: int | None, layers: int, layer_colors: list[QColor]) -> None:
+        """Gradient mode: the current layer (None in mix mode) and the color of each layer."""
+        self._layer = layer
+        self._layers = layers
+        self._layer_colors = list(layer_colors)
+        self.update()
+
+    def note_layer(self, moved: bool) -> None:
+        """Show the badge and highlight it after a layer key press."""
+        now = time.monotonic()
+        self._badge_until = now + 2.5
+        self._layer_pulse_until = now + 0.6
+        self._layer_limit = not moved
+        self.update()
+        QTimer.singleShot(650, self.update)
+        QTimer.singleShot(2600, self.update)
+
     def wants_visible(self) -> bool:
         now = time.monotonic()
         return bool(self._message or now < self._flash_until or self._enabled or now < self._badge_until)
@@ -149,7 +172,9 @@ class Overlay(QWidget):
                 if self._enabled:
                     self._draw_tabs(p, g)
                 if show_badge:
-                    self._draw_badge(p, g)
+                    left = self._draw_badge(p, g)
+                    if self._layer is not None and self._layer_colors:
+                        self._draw_meter(p, g, left)
             elif show_badge:
                 self._draw_badge(p, None)
         if message:
@@ -187,10 +212,16 @@ class Overlay(QWidget):
                 p.setPen(QColor(255, 255, 255))
                 p.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
 
-    def _draw_badge(self, p: QPainter, g: HotbarGeometry | None) -> None:
+    def _draw_badge(self, p: QPainter, g: HotbarGeometry | None) -> float:
+        """Draw the on/off badge. Return its left edge."""
         k = 1.0 / self._dpr
         on = self._enabled
-        text = "SHUFFLE ON" if on else "SHUFFLE OFF"
+        if self._layer is not None and self._layers:
+            text = f"{'ON' if on else 'OFF'} · LAYER {self._layer + 1}/{self._layers}"
+            if self._layer_limit and time.monotonic() < self._badge_until:
+                text += " · TOP" if self._layer >= self._layers - 1 else " · BOTTOM"
+        else:
+            text = "SHUFFLE ON" if on else "SHUFFLE OFF"
         font = QFont(self.font())
         font.setPixelSize(max(11, int((g.pitch * k * 0.24) if g else 13)))
         font.setBold(True)
@@ -217,6 +248,42 @@ class Overlay(QWidget):
         p.setPen(QColor(14, 26, 9) if on else QColor(220, 222, 228))
         text_rect = QRectF(dot_rect.right() + pad_x * 0.5, rect.top(), rect.right() - dot_rect.right(), rect.height())
         p.drawText(text_rect, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+        if time.monotonic() < self._layer_pulse_until:
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            p.setPen(QPen(QColor(255, 255, 255, 230), 2.0))
+            p.drawPath(path)
+        return rect.left()
+
+    def _draw_meter(self, p: QPainter, g: HotbarGeometry, right: float) -> None:
+        """A vertical bar with the color of each layer and a marker at the current layer."""
+        k = 1.0 / self._dpr
+        pitch = g.pitch * k
+        n = len(self._layer_colors)
+        w = max(8.0, 0.2 * pitch)
+        h = max(60.0, 2.4 * pitch)
+        bottom = (g.cy + 0.45 * g.pitch) * k
+        x = right - 0.3 * pitch - w
+        back = QRectF(x - 4, bottom - h - 4, w + 8, h + 8)
+        path = QPainterPath()
+        path.addRoundedRect(back, 5, 5)
+        p.fillPath(path, QColor(20, 22, 26, 225))
+        p.setPen(QPen(QColor(255, 255, 255, 70), 1.0))
+        p.drawPath(path)
+        p.setPen(Qt.PenStyle.NoPen)
+        row = h / n
+        for i, color in enumerate(self._layer_colors):
+            p.fillRect(QRectF(x, bottom - (i + 1) * row, w, row + 0.5), color)
+        layer = min(max(self._layer or 0, 0), n - 1)
+        top = bottom - (layer + 1) * row
+        marker = QRectF(x - 2, top - 1.5, w + 4, max(3.0, row + 3))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(QPen(QColor(255, 255, 255), 2.0))
+        p.drawRect(marker)
+        cy = top + row / 2
+        a = max(4.0, 0.08 * pitch)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(255, 255, 255))
+        p.drawPolygon(QPolygonF([QPointF(x - 6, cy), QPointF(x - 6 - a, cy - a), QPointF(x - 6 - a, cy + a)]))
 
     def _draw_message(self, p: QPainter, text: str) -> None:
         font = QFont(self.font())

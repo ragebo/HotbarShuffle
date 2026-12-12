@@ -132,8 +132,36 @@ QSlider::sub-page:vertical {{ background: {FIELD}; width: 8px; border-radius: 4p
 QSlider::handle:vertical {{
     background: #f1f2f4; height: 16px; width: 16px; margin: 0 -4px; border-radius: 8px;
 }}
+QSlider::groove:horizontal {{ background: {FIELD}; height: 6px; border-radius: 3px; }}
+QSlider::sub-page:horizontal {{ background: {ACCENT}; height: 6px; border-radius: 3px; }}
+QSlider::add-page:horizontal {{ background: {FIELD}; height: 6px; border-radius: 3px; }}
+QSlider::handle:horizontal {{
+    background: #f1f2f4; width: 14px; height: 14px; margin: -4px 0; border-radius: 7px;
+}}
 QSlider::add-page:vertical:disabled {{ background: #3a3f48; }}
 QSlider::handle:vertical:disabled {{ background: #5b606b; }}
+QSlider[auto="true"]::add-page:vertical:disabled {{ background: #5aa03d; }}
+QSlider[auto="true"]::handle:vertical:disabled {{ background: #dfe2e6; }}
+QLabel#slotRole {{
+    font-size: 10px; font-weight: 700; color: #5d626d; padding: 1px 9px; border-radius: 9px;
+}}
+QLabel#slotRole[stop="true"] {{ color: {ACCENT_TEXT}; background: {ACCENT}; }}
+QPushButton#seg {{
+    background: {PANEL}; border: 1px solid {BORDER}; border-radius: 0; padding: 8px 18px;
+    color: {MUTED}; font-weight: 600;
+}}
+QPushButton#seg[pos="left"] {{ border-top-left-radius: 9px; border-bottom-left-radius: 9px; }}
+QPushButton#seg[pos="right"] {{
+    border-top-right-radius: 9px; border-bottom-right-radius: 9px; border-left: none;
+}}
+QPushButton#seg:hover {{ color: {TEXT}; }}
+QPushButton#seg:checked {{ background: #2f4626; color: {TEXT}; border-color: #4f8a37; }}
+QPushButton#step {{
+    min-width: 36px; max-width: 36px; min-height: 36px; max-height: 36px; padding: 0;
+    border-radius: 18px; font-size: 18px; font-weight: 700;
+}}
+QLabel#layerValue {{ font-size: 24px; font-weight: 700; }}
+QLabel#layerOf {{ color: {MUTED}; font-size: 13px; }}
 
 QGroupBox {{
     border: 1px solid {BORDER}; border-radius: 10px; margin-top: 14px; padding: 12px 10px 8px 10px;
